@@ -135,7 +135,7 @@ final class CoralSlider: NSSlider {
 }
 
 final class CoralButton: NSButton {
-    enum Style { case primary, secondary }
+    enum Style { case primary, secondary, active }
     private var style: Style = .secondary
 
     init(title: String, style: Style, target: AnyObject?, action: Selector?) {
@@ -165,7 +165,20 @@ final class CoralButton: NSButton {
             path.lineWidth = 1
             path.stroke()
             drawCenteredTitle(attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: Palette.ink])
+        case .active:
+            (isHighlighted ? Palette.track : Palette.accent.withAlphaComponent(0.12)).setFill()
+            path.fill()
+            Palette.accent.withAlphaComponent(0.75).setStroke()
+            path.lineWidth = 1
+            path.stroke()
+            drawCenteredTitle(attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Palette.accentDark])
         }
+    }
+
+    func setStyle(_ newStyle: Style) {
+        guard newStyle != style else { return }
+        style = newStyle
+        needsDisplay = true
     }
 
     private func drawCenteredTitle(attributes: [NSAttributedString.Key: Any]) {
@@ -175,6 +188,26 @@ final class CoralButton: NSButton {
                           y: (bounds.height - size.height) / 2,
                           width: size.width, height: size.height)
         str.draw(in: rect)
+    }
+}
+
+// Fixed viewport guide at the same vertical position where T places the start
+// of a section. It is purely visual: hitTest returns nil so mouse/scroll events
+// reach the prompter surface underneath.
+final class ReadingLineView: NSView {
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let color = NSColor(calibratedRed: 1.0, green: 0.60, blue: 0.48, alpha: 1.0)
+        // Core line sits at the top edge (the reading boundary); a soft halo
+        // fades downward so it never washes over the upcoming text.
+        color.withAlphaComponent(0.16).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 0, y: bounds.minY, width: bounds.width, height: bounds.height - 2), xRadius: 3, yRadius: 3).fill()
+        color.withAlphaComponent(0.78).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 0, y: bounds.maxY - 2, width: bounds.width, height: 2), xRadius: 1, yRadius: 1).fill()
     }
 }
 
@@ -204,6 +237,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
     var prompterWindow: PrompterPanel!
     var prompterScroll: NSScrollView!
     var prompterTextView: PrompterTextView!
+    var readingLineView: ReadingLineView!
 
     var titleLabel: NSTextField!
     var subtitleLabel: NSTextField!
@@ -222,6 +256,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
     var fontValueLabel: NSTextField!
     var speedValueLabel: NSTextField!
     var playButton: NSButton!
+    var narrowPresetButton: CoralButton!
+    var readingLineButton: CoralButton!
     var signatureButton: NSButton!
     private var profilePopover: NSPopover?
 
@@ -233,7 +269,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
     private(set) var opacity: CGFloat = 0.88
     private(set) var fontSize: CGFloat = 48
     private(set) var speed: CGFloat = 60
+    private(set) var isNarrowPresetActive = false
+    private(set) var isReadingLineVisible = true
+    private var savedNormalPrompterFrame: NSRect?
     private var initialScript: String
+
+    static let narrowPresetSize = NSSize(width: 460, height: 300)
+    static let readingLineHeight: CGFloat = 4
 
     init(loadSettings: Bool) {
         self.loadSettings = loadSettings
@@ -247,6 +289,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
             }
             if defaults.object(forKey: "speed") != nil {
                 speed = CGFloat(defaults.double(forKey: "speed"))
+            }
+            if defaults.object(forKey: "showReadingLine") != nil {
+                isReadingLineVisible = defaults.bool(forKey: "showReadingLine")
             }
         } else {
             self.initialScript = AppController.sampleScript
@@ -315,6 +360,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         buildEditorWindow()
         updateControlLabels()
         updatePlayButton()
+        updatePresetButtons()
         renderPrompter(resetScroll: true)
     }
 
@@ -391,6 +437,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         prompterTextView.textContainerInset = NSSize(width: 48, height: 120)
         prompterTextView.insertionPointColor = .clear
         root.addSubview(prompterScroll)
+        readingLineView = ReadingLineView(frame: .zero)
+        readingLineView.isHidden = !isReadingLineVisible
+        root.addSubview(readingLineView)
         prompterWindow.contentView = root
         prompterWindow.initialFirstResponder = prompterTextView
 
@@ -488,19 +537,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         let retakeButton = CoralButton(title: "重录本段 (T)", style: .secondary, target: self, action: #selector(retakePressed(_:)))
         retakeButton.tag = 105
         retakeButton.toolTip = "按空白行分段，回到当前段开头并在顶部留出约两行起读空间；保持播放或暂停"
-        for b in [playButton!, resetButton, showButton, retakeButton] {
+
+        narrowPresetButton = CoralButton(title: "镜头下窄窗", style: .secondary, target: self, action: #selector(narrowPresetPressed(_:)))
+        narrowPresetButton.tag = 106
+        narrowPresetButton.toolTip = "把提词窗移到当前屏幕上方居中的窄窗；可继续拖动摆位，退出后恢复原窗口尺寸和位置"
+        readingLineButton = CoralButton(title: "隐藏阅读线", style: .secondary, target: self, action: #selector(readingLinePressed(_:)))
+        readingLineButton.tag = 107
+        readingLineButton.toolTip = "显示或隐藏与 T 重录起读位置对齐的固定淡橙红阅读线；不影响文字和鼠标操作"
+
+        for b in [playButton!, resetButton, showButton, retakeButton, narrowPresetButton!, readingLineButton!] {
             root.addSubview(b)
         }
         playButton.tag = 101
         resetButton.tag = 102
         showButton.tag = 103
 
-        signatureButton = NSButton(title: "社长杨鹏鹏 · 版本 V1.1", target: self, action: #selector(signaturePressed(_:)))
+        signatureButton = NSButton(title: "社长杨鹏鹏 · 版本 V1.2", target: self, action: #selector(signaturePressed(_:)))
         signatureButton.isBordered = false
         signatureButton.focusRingType = .none
         signatureButton.alignment = .right
         signatureButton.attributedTitle = NSAttributedString(
-            string: "社长杨鹏鹏 · 版本 V1.1",
+            string: "社长杨鹏鹏 · 版本 V1.2",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 11),
                 .foregroundColor: Palette.accent,
@@ -511,7 +568,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         signatureButton.tag = 104
         root.addSubview(signatureButton)
 
-        hintLabel = NSTextField(wrappingLabelWithString: "点「开始 (Space)」或点一下提词窗后按空格开始 / 暂停。滚轮、触控板或方向键手动滚动后会从新位置继续自动滚动；编辑器里的空格正常输入。")
+        hintLabel = NSTextField(wrappingLabelWithString: "Space 开始/暂停，T 重录本段，R 回到顶部；窄窗可拖动并随时退出恢复原窗口，阅读线仅作起读参考。")
         hintLabel.font = NSFont.systemFont(ofSize: 11)
         hintLabel.textColor = Palette.sub
         hintLabel.maximumNumberOfLines = 0
@@ -550,12 +607,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         let editorTop: CGFloat = sectionY + 20
 
         let slidersH: CGFloat = 112
+        let presetsH: CGFloat = 34
         let buttonsH: CGFloat = 34
         let hintH: CGFloat = 32
         let footerH: CGFloat = 18
         let bottomPad: CGFloat = 16
-        let gaps: CGFloat = 14 + 12 + 8 + 8 + 6
-        let editorH = max(120, b.height - editorTop - slidersH - buttonsH - hintH - footerH - gaps - bottomPad)
+        let gaps: CGFloat = 14 + 8 + 8 + 8 + 6
+        let editorH = max(120, b.height - editorTop - slidersH - presetsH - buttonsH - hintH - footerH - gaps - bottomPad)
 
         editorCard.frame = NSRect(x: pad, y: editorTop, width: w - 2 * pad, height: editorH)
         let innerInset: CGFloat = 10
@@ -576,10 +634,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
             pair.0.frame = NSRect(x: rowInsetX + labelW + 8, y: rowY + 5, width: sliderW, height: 24)
             pair.2.frame = NSRect(x: w - 2 * pad - rowInsetX - valueW, y: rowY + 8, width: valueW, height: 18)
         }
-        y += slidersH + 12
+        y += slidersH + 8
 
         let gap: CGFloat = 8
         let totalW = w - 2 * pad
+        let presetW = (totalW - gap) / 2
+        narrowPresetButton.frame = NSRect(x: pad, y: y, width: presetW, height: presetsH)
+        readingLineButton.frame = NSRect(x: pad + presetW + gap, y: y, width: presetW, height: presetsH)
+        y += presetsH + 8
+
         let primaryW = (totalW - gap * 3) / 4
         let sideW = primaryW
         playButton.frame = NSRect(x: pad, y: y, width: primaryW, height: buttonsH)
@@ -632,6 +695,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
 
     private func updatePlayButton() {
         playButton?.title = isPlaying ? "暂停 (Space)" : "开始 (Space)"
+    }
+
+    private func updatePresetButtons() {
+        narrowPresetButton?.title = isNarrowPresetActive ? "退出窄窗" : "镜头下窄窗"
+        narrowPresetButton?.setStyle(isNarrowPresetActive ? .active : .secondary)
+        readingLineButton?.title = isReadingLineVisible ? "隐藏阅读线" : "显示阅读线"
+        readingLineButton?.setStyle(isReadingLineVisible ? .active : .secondary)
     }
 
     func renderPrompter(resetScroll: Bool) {
@@ -687,6 +757,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
             f.size.height = h
             prompterTextView.frame = f
         }
+        updateReadingLine()
     }
 
     func maxScrollY() -> CGFloat {
@@ -701,6 +772,105 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         prompterScroll.reflectScrolledClipView(clip)
     }
 
+    // MARK: Reading line & narrow camera preset
+
+    // Viewport-fixed guide whose top edge matches the exact T retake lead.
+    func updateReadingLine() {
+        guard let root = prompterWindow?.contentView,
+              readingLineView != nil,
+              prompterScroll != nil
+        else { return }
+        let lead = readingLeadOffset()
+        // The viewport guide is fixed to the scroll view's top edge, so it does
+        // not depend on the document's current scroll offset. AppKit's root view
+        // is non-flipped, hence distance-from-top maps to frame.maxY - lead.
+        let boundaryY = prompterScroll.frame.maxY - lead
+        let insetX: CGFloat = root.bounds.width < 420 ? 18 : 28
+        let lineHeight = AppController.readingLineHeight
+        let clampInset = max(0, insetX)
+        let frame = NSRect(x: clampInset,
+                           y: boundaryY - lineHeight,
+                           width: max(0, root.bounds.width - clampInset * 2),
+                           height: lineHeight)
+        readingLineView.frame = frame
+        // Hide only when the reading boundary itself falls outside a very short viewport.
+        readingLineView.isHidden = !isReadingLineVisible || boundaryY < -0.5 || boundaryY > root.bounds.height + 0.5
+        readingLineView.needsDisplay = true
+    }
+
+    func narrowPresetTargetFrame() -> NSRect {
+        let screen = prompterWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let width = min(AppController.narrowPresetSize.width, max(320, visible.width - 40))
+        let height = min(AppController.narrowPresetSize.height, max(180, visible.height - 40))
+        let topInset: CGFloat = 8
+        let x = visible.midX - width / 2
+        let y = visible.maxY - topInset - height
+        return NSRect(x: round(x), y: round(y), width: round(width), height: round(height))
+    }
+
+    func toggleNarrowPreset() {
+        if isNarrowPresetActive {
+            exitNarrowPreset()
+        } else {
+            enterNarrowPreset()
+        }
+    }
+
+    func enterNarrowPreset() {
+        guard !isNarrowPresetActive else { return }
+        savedNormalPrompterFrame = prompterWindow.frame
+        let keepY = prompterScroll.contentView.bounds.origin.y
+        let target = narrowPresetTargetFrame()
+        isNarrowPresetActive = true
+        prompterWindow.setFrame(target, display: true)
+        prompterWindow.contentView?.layoutSubtreeIfNeeded()
+        updatePrompterHeight()
+        // Window resizing can make AppKit chase the prior focus/first responder;
+        // pin the reading position so text never jumps under the titlebar.
+        programmaticScroll(to: keepY)
+        updatePresetButtons()
+        updateReadingLine()
+    }
+
+    func exitNarrowPreset() {
+        guard isNarrowPresetActive else { return }
+        let keepY = prompterScroll.contentView.bounds.origin.y
+        isNarrowPresetActive = false
+        if let restore = savedNormalPrompterFrame {
+            prompterWindow.setFrame(restore, display: true)
+        }
+        savedNormalPrompterFrame = nil
+        prompterWindow.contentView?.layoutSubtreeIfNeeded()
+        updatePrompterHeight()
+        programmaticScroll(to: keepY)
+        updatePresetButtons()
+        updateReadingLine()
+    }
+
+    func setReadingLineVisible(_ visible: Bool) {
+        guard isReadingLineVisible != visible else {
+            updateReadingLine()
+            return
+        }
+        isReadingLineVisible = visible
+        updatePresetButtons()
+        updateReadingLine()
+        saveSettings()
+    }
+
+    func toggleReadingLine() {
+        setReadingLineVisible(!isReadingLineVisible)
+    }
+
+    @objc private func narrowPresetPressed(_ sender: Any?) {
+        toggleNarrowPreset()
+    }
+
+    @objc private func readingLinePressed(_ sender: Any?) {
+        toggleReadingLine()
+    }
+
     @objc private func prompterClipFrameChanged(_ note: Notification) {
         // Keep content height in sync when the reading window is resized.
         guard prompterTextView != nil else { return }
@@ -709,6 +879,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         if y > maxScrollY() {
             programmaticScroll(to: maxScrollY())
         }
+        updateReadingLine()
     }
 
     // MARK: Playback
@@ -907,7 +1078,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         link.frame = NSRect(x: 20, y: 116, width: 214, height: 30)
         v.addSubview(link)
 
-        let ver = NSTextField(labelWithString: "提词器 · 版本 V1.1")
+        let ver = NSTextField(labelWithString: "提词器 · 版本 V1.2")
         ver.font = NSFont.systemFont(ofSize: 10)
         ver.textColor = Palette.sub
         ver.alignment = .right
@@ -987,6 +1158,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         defaults.set(Double(opacity), forKey: "opacity")
         defaults.set(Double(fontSize), forKey: "fontSize")
         defaults.set(Double(speed), forKey: "speed")
+        defaults.set(isReadingLineVisible, forKey: "showReadingLine")
     }
 }
 
@@ -1130,7 +1302,7 @@ enum SelfTest {
         c.editorWindow.contentView?.layoutSubtreeIfNeeded()
         c.editorWindow.contentView?.layout()
         let sig = c.signatureButton!
-        check(sig.attributedTitle.string.contains("社长杨鹏鹏") && sig.attributedTitle.string.contains("版本 V1.1"), "signature mark shows 社长杨鹏鹏 and 版本 V1.1")
+        check(sig.attributedTitle.string.contains("社长杨鹏鹏") && sig.attributedTitle.string.contains("版本 V1.2"), "signature mark shows 社长杨鹏鹏 and 版本 V1.2")
         let winH = c.editorWindow.contentView?.bounds.height ?? 0
         check(sig.frame.maxX <= (c.editorWindow.contentView?.bounds.width ?? 0) + 0.5 && sig.frame.minY > c.editorScroll.frame.maxY && sig.frame.maxY <= winH, "signature mark sits at bottom-right of the script editor area")
         let pop = c.makeProfilePopover()
@@ -1138,7 +1310,7 @@ enum SelfTest {
         let texts = subviews.compactMap { ($0 as? NSTextField)?.stringValue } + subviews.compactMap { ($0 as? NSButton)?.title }
         check(texts.contains(where: { $0.contains("码造社") }), "profile popover contains concise bio")
         check(texts.contains(where: { $0.contains("github.com/mazaoshe") }), "profile popover contains GitHub link")
-        check(texts.contains(where: { $0.contains("版本 V1.1") }), "profile popover shows version V1.1")
+        check(texts.contains(where: { $0.contains("版本 V1.2") }), "profile popover shows version V1.2")
 
         c.setPlaying(false)
         c.fontSlider.doubleValue = 48
@@ -1230,6 +1402,112 @@ enum SelfTest {
         c.prompterTextView.keyDown(with: tEvent)
         check(abs(yNow() - expectedLast) < 1 && c.isPlaying, "T at final boundary selects final section with lead and keeps playing")
         c.setPlaying(false)
+
+        // Reading line: fixed at the same lead T uses, follows font & window.
+        let root = c.prompterWindow.contentView!
+        func lineLeadDistance() -> CGFloat {
+            c.prompterScroll.frame.maxY - c.readingLineView.frame.maxY
+        }
+        func verifyLineMatchesT(_ name: String) {
+            c.prompterWindow.contentView?.layoutSubtreeIfNeeded()
+            c.updateReadingLine()
+            c.retakeSection()
+            let lead = c.readingLeadOffset()
+            check(c.readingLineView != nil && !c.readingLineView.isHidden, "\(name): reading line is visible")
+            check(abs(lineLeadDistance() - lead) < 1.5, "\(name): reading line aligns with T lead (line=\(Int(lineLeadDistance())) lead=\(Int(lead)))")
+            check(abs((c.sectionY(c.sectionStarts().first!) - yNow()) - lead) < 1.5, "\(name): first section starts at the reading line after T (offset=\(Int(c.sectionY(c.sectionStarts().first!) - yNow())) lead=\(Int(lead)))")
+            check(c.readingLineView.hitTest(NSPoint(x: 10, y: 1)) == nil, "\(name): reading line does not intercept mouse events")
+        }
+        c.fontSlider.doubleValue = 48
+        c.fontSizeChanged(c.fontSlider)
+        c.editorTextView.string = script
+        c.renderPrompter(resetScroll: true)
+        verifyLineMatchesT("normal 48 pt")
+        let normalLineWidth = c.readingLineView.frame.width
+        c.fontSlider.doubleValue = 24
+        c.fontSizeChanged(c.fontSlider)
+        c.renderPrompter(resetScroll: true)
+        verifyLineMatchesT("normal 24 pt")
+        c.fontSlider.doubleValue = 80
+        c.fontSizeChanged(c.fontSlider)
+        c.renderPrompter(resetScroll: true)
+        verifyLineMatchesT("normal 80 pt")
+        c.fontSlider.doubleValue = 48
+        c.fontSizeChanged(c.fontSlider)
+        c.renderPrompter(resetScroll: true)
+
+        // Independent reading-line toggle.
+        let lineButton = c.editorWindow.contentView?.viewWithTag(107) as? CoralButton
+        check(lineButton?.title == "隐藏阅读线", "reading line toggle starts enabled and labelled 隐藏阅读线")
+        lineButton?.performClick(nil)
+        check(!c.isReadingLineVisible && c.readingLineView.isHidden && lineButton?.title == "显示阅读线", "reading line toggle hides guide independently")
+        check(!c.isNarrowPresetActive, "toggling reading line does not change narrow preset")
+        lineButton?.performClick(nil)
+        check(c.isReadingLineVisible && !c.readingLineView.isHidden && lineButton?.title == "隐藏阅读线", "reading line toggle restores guide")
+
+        // Narrow camera preset: save normal frame, place near top center of current screen.
+        let normalFrame = NSRect(x: 160, y: 140, width: 900, height: 400)
+        c.prompterWindow.setFrame(normalFrame, display: true)
+        c.prompterWindow.contentView?.layoutSubtreeIfNeeded()
+        c.renderPrompter(resetScroll: true)
+        let narrowButton = c.editorWindow.contentView?.viewWithTag(106) as? CoralButton
+        let visible = (c.prompterWindow.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let target = c.narrowPresetTargetFrame()
+        narrowButton?.performClick(nil)
+        c.prompterWindow.contentView?.layoutSubtreeIfNeeded()
+        let narrowFrame = c.prompterWindow.frame
+        check(abs(yNow()) < 0.01, "entering narrow preset keeps reading position at top")
+        check(abs((c.sectionY(c.sectionStarts().first!) - yNow()) - c.readingLeadOffset()) < 1.5, "first section stays aligned with reading line after entering narrow preset")
+        check(c.isNarrowPresetActive && narrowButton?.title == "退出窄窗", "narrow preset activates from console button")
+        check(abs(narrowFrame.width - target.width) < 0.5 && abs(narrowFrame.height - target.height) < 0.5, "narrow preset uses compact 460x300 size")
+        check(narrowFrame.width < normalFrame.width && narrowFrame.height < normalFrame.height, "narrow preset is smaller than normal window")
+        check(abs(narrowFrame.maxY - (visible.maxY - 8)) < 1.0 && narrowFrame.maxY <= visible.maxY, "narrow preset sits just below top edge near camera")
+        check(abs(narrowFrame.midX - visible.midX) < 1.0, "narrow preset is centered horizontally near camera")
+        check(c.prompterWindow.isMovableByWindowBackground, "narrow preset still supports background drag")
+        verifyLineMatchesT("narrow 48 pt")
+        check(c.readingLineView.frame.width < normalLineWidth, "reading line follows narrower window width")
+
+        // Different font size and short final section inside the narrow preset.
+        c.fontSlider.doubleValue = 72
+        c.fontSizeChanged(c.fontSlider)
+        c.renderPrompter(resetScroll: true)
+        verifyLineMatchesT("narrow 72 pt")
+        c.editorTextView.string = String(repeating: "窄窗前段内容。", count: 60) + "\n\n短末段。"
+        c.renderPrompter(resetScroll: true)
+        let narrowShortStarts = c.sectionStarts()
+        let narrowLastY = c.sectionY(narrowShortStarts.last!)
+        let narrowLead = c.readingLeadOffset()
+        c.programmaticScroll(to: c.maxScrollY())
+        c.retakeSection()
+        check(abs((narrowLastY - yNow()) - narrowLead) < 1 && abs(lineLeadDistance() - narrowLead) < 1.5, "narrow short final section aligns with reading line (offset=\(Int(narrowLastY - yNow())) lead=\(Int(narrowLead)) line=\(Int(lineLeadDistance())) max=\(Int(c.maxScrollY())) lastY=\(Int(narrowLastY)))")
+
+        // Playing T inside narrow preset keeps playback; Space still pauses; R resets.
+        c.fontSlider.doubleValue = 48
+        c.fontSizeChanged(c.fontSlider)
+        c.editorTextView.string = script
+        c.renderPrompter(resetScroll: true)
+        c.setPlaying(true)
+        c.retakeSection()
+        check(c.isPlaying, "T in narrow preset keeps playback")
+        c.prompterTextView.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                          windowNumber: c.prompterWindow.windowNumber, context: nil,
+                                                          characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!)
+        check(!c.isPlaying, "Space in narrow preset still pauses")
+        c.prompterTextView.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                          windowNumber: c.prompterWindow.windowNumber, context: nil,
+                                                          characters: "r", charactersIgnoringModifiers: "r", isARepeat: false, keyCode: 15)!)
+        check(!c.isPlaying && yNow() < 0.01, "R in narrow preset still resets and pauses")
+
+        // Simulate a drag while active, then exit: original size and position return.
+        let movedNarrowFrame = NSRect(x: narrowFrame.minX + 73, y: narrowFrame.minY - 41, width: narrowFrame.width, height: narrowFrame.height)
+        c.prompterWindow.setFrame(movedNarrowFrame, display: true)
+        check(abs(c.prompterWindow.frame.minX - movedNarrowFrame.minX) < 0.5, "narrow preset window can be dragged away from camera position")
+        narrowButton?.performClick(nil)
+        c.prompterWindow.contentView?.layoutSubtreeIfNeeded()
+        check(!c.isNarrowPresetActive && narrowButton?.title == "镜头下窄窗", "narrow preset exits from console button")
+        check(abs(c.prompterWindow.frame.minX - normalFrame.minX) < 0.5 && abs(c.prompterWindow.frame.minY - normalFrame.minY) < 0.5, "exiting narrow preset restores original position")
+        check(abs(c.prompterWindow.frame.width - normalFrame.width) < 0.5 && abs(c.prompterWindow.frame.height - normalFrame.height) < 0.5, "exiting narrow preset restores original size")
+        check(c.isReadingLineVisible && !c.readingLineView.isHidden, "reading line remains independent after exiting narrow preset")
 
         c.setPlaying(false)
         c.editorTextView.string = " \n\n"
