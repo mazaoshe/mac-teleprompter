@@ -10,6 +10,7 @@ final class PrompterPanel: NSPanel {
 final class PrompterTextView: NSTextView {
     var onTogglePlay: (() -> Void)?
     var onReset: (() -> Void)?
+    var onRetake: (() -> Void)?
     var onManualScroll: ((CGFloat) -> Void)?
     var onUserScroll: (() -> Void)?
 
@@ -37,6 +38,7 @@ final class PrompterTextView: NSTextView {
         if mods.isEmpty {
             switch event.keyCode {
             case 49: onTogglePlay?(); return                      // Space
+            case 17: onRetake?(); return // T
             case 15: onReset?(); return                          // R
             case 125: onManualScroll?(72); return                // Down
             case 126: onManualScroll?(-72); return               // Up
@@ -393,6 +395,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         prompterWindow.initialFirstResponder = prompterTextView
 
         prompterTextView.onTogglePlay = { [weak self] in self?.togglePlay() }
+        prompterTextView.onRetake = { [weak self] in self?.retakeSection() }
         prompterTextView.onReset = { [weak self] in self?.resetToTop() }
         prompterTextView.onManualScroll = { [weak self] delta in self?.manualScroll(by: delta) }
         prompterTextView.onUserScroll = { [weak self] in self?.noteManualScroll() }
@@ -482,19 +485,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         playButton = CoralButton(title: "开始 (Space)", style: .primary, target: self, action: #selector(playButtonPressed(_:)))
         let resetButton = CoralButton(title: "回到顶部 (R)", style: .secondary, target: self, action: #selector(resetButtonPressed(_:)))
         let showButton = CoralButton(title: "显示提词窗", style: .secondary, target: self, action: #selector(showPrompterPressed(_:)))
-        for b in [playButton!, resetButton, showButton] {
+        let retakeButton = CoralButton(title: "重录本段 (T)", style: .secondary, target: self, action: #selector(retakePressed(_:)))
+        retakeButton.tag = 105
+        retakeButton.toolTip = "按空白行分段，回到当前段开头并在顶部留出约两行起读空间；保持播放或暂停"
+        for b in [playButton!, resetButton, showButton, retakeButton] {
             root.addSubview(b)
         }
         playButton.tag = 101
         resetButton.tag = 102
         showButton.tag = 103
 
-        signatureButton = NSButton(title: "社长杨鹏鹏 · 版本 V1.0", target: self, action: #selector(signaturePressed(_:)))
+        signatureButton = NSButton(title: "社长杨鹏鹏 · 版本 V1.1", target: self, action: #selector(signaturePressed(_:)))
         signatureButton.isBordered = false
         signatureButton.focusRingType = .none
         signatureButton.alignment = .right
         signatureButton.attributedTitle = NSAttributedString(
-            string: "社长杨鹏鹏 · 版本 V1.0",
+            string: "社长杨鹏鹏 · 版本 V1.1",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 11),
                 .foregroundColor: Palette.accent,
@@ -574,8 +580,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
 
         let gap: CGFloat = 8
         let totalW = w - 2 * pad
-        let primaryW = (totalW - gap * 2) * 0.38
-        let sideW = (totalW - gap * 2 - primaryW) / 2
+        let primaryW = (totalW - gap * 3) / 4
+        let sideW = primaryW
         playButton.frame = NSRect(x: pad, y: y, width: primaryW, height: buttonsH)
         if let reset = root.viewWithTag(102) {
             reset.frame = NSRect(x: pad + primaryW + gap, y: y, width: sideW, height: buttonsH)
@@ -583,6 +589,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         if let show = root.viewWithTag(103) {
             show.frame = NSRect(x: pad + primaryW + gap + sideW + gap, y: y, width: sideW, height: buttonsH)
         }
+        root.viewWithTag(105)?.frame = NSRect(x: pad + (primaryW + gap) * 3, y: y, width: sideW, height: buttonsH)
         y += buttonsH + 8
 
         hintLabel.frame = NSRect(x: pad + 2, y: y, width: w - 2 * pad - 4, height: hintH)
@@ -661,12 +668,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
             f.size.width = clipW
             prompterTextView.frame = f
         }
+        // Keep enough top padding for the two-line retake lead even at large font sizes.
+        let lead = readingLeadOffset()
+        let topInset = max(120, lead)
+        if abs(prompterTextView.textContainerInset.height - topInset) > 0.5 {
+            prompterTextView.textContainerInset = NSSize(width: prompterTextView.textContainerInset.width, height: topInset)
+        }
         guard let lm = prompterTextView.layoutManager, let tc = prompterTextView.textContainer else { return }
         lm.ensureLayout(for: tc)
         let used = lm.usedRect(for: tc)
         let inset = prompterTextView.textContainerInset
         let needed = ceil(used.height + inset.height * 2 + 8)
-        let h = max(needed, clip.bounds.height)
+        // Leave enough trailing space to bring even a one-line final section to the reading edge.
+        let lastStartY = sectionStarts().last.map { sectionY($0) } ?? 0
+        let h = max(needed, clip.bounds.height + lastStartY)
         if abs(prompterTextView.frame.height - h) > 0.5 {
             var f = prompterTextView.frame
             f.size.height = h
@@ -753,6 +768,70 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         setPlaying(true)
     }
 
+    // Blank lines delimit sections; soft wrapping never creates a section.
+    func sectionStarts() -> [Int] {
+        let text = prompterTextView.string as NSString
+        var starts: [Int] = []
+        var offset = 0
+        var needsStart = true
+        while offset < text.length {
+            let range = text.lineRange(for: NSRange(location: offset, length: 0))
+            let blank = text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !blank && needsStart { starts.append(range.location) }
+            needsStart = blank
+            offset = NSMaxRange(range)
+        }
+        return starts
+    }
+
+    func sectionY(_ index: Int) -> CGFloat {
+        guard let lm = prompterTextView.layoutManager, let tc = prompterTextView.textContainer else { return 0 }
+        lm.ensureLayout(for: tc)
+        let glyph = lm.glyphIndexForCharacter(at: index)
+        return lm.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + prompterTextView.textContainerOrigin.y
+    }
+
+    // Height of one rendered line at the given character, including line spacing.
+    func readingLineHeight(atCharacter index: Int) -> CGFloat {
+        guard let lm = prompterTextView.layoutManager, let tc = prompterTextView.textContainer else { return 0 }
+        lm.ensureLayout(for: tc)
+        let length = (prompterTextView.string as NSString).length
+        if length > 0 {
+            let charIndex = min(max(index, 0), length - 1)
+            let glyph = lm.glyphIndexForCharacter(at: charIndex)
+            if glyph < lm.numberOfGlyphs {
+                return lm.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).height
+            }
+        }
+        let font = prompterTextView.font ?? NSFont.systemFont(ofSize: fontSize, weight: .medium)
+        let spacing = prompterTextView.defaultParagraphStyle?.lineSpacing ?? max(8, fontSize * 0.28)
+        return lm.defaultLineHeight(for: font) + spacing
+    }
+
+    // Section starts land two rendered lines below the viewport top so reading
+    // has a little lead-in space; the offset scales with the current font size.
+    func readingLeadOffset() -> CGFloat {
+        readingLineHeight(atCharacter: sectionStarts().first ?? 0) * 2
+    }
+
+    @objc private func retakePressed(_ sender: Any?) { retakeSection() }
+
+    func retakeSection() {
+        updatePrompterHeight()
+        let y = prompterScroll.contentView.bounds.minY
+        let starts = sectionStarts()
+        guard let first = starts.first else { return }
+        let lead = readingLeadOffset()
+        let anchor = y + lead
+        let start = starts.last(where: { sectionY($0) <= anchor + 0.5 }) ?? first
+        let target = max(0, sectionY(start) - lead)
+        programmaticScroll(to: target)
+        if isPlaying {
+            cancelManualScrollResume()
+            startTimer()
+        }
+    }
+
     func resetToTop() {
         setPlaying(false)
         programmaticScroll(to: 0)
@@ -828,7 +907,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         link.frame = NSRect(x: 20, y: 116, width: 214, height: 30)
         v.addSubview(link)
 
-        let ver = NSTextField(labelWithString: "提词器 · 版本 V1.0")
+        let ver = NSTextField(labelWithString: "提词器 · 版本 V1.1")
         ver.font = NSFont.systemFont(ofSize: 10)
         ver.textColor = Palette.sub
         ver.alignment = .right
@@ -1051,7 +1130,7 @@ enum SelfTest {
         c.editorWindow.contentView?.layoutSubtreeIfNeeded()
         c.editorWindow.contentView?.layout()
         let sig = c.signatureButton!
-        check(sig.attributedTitle.string.contains("社长杨鹏鹏") && sig.attributedTitle.string.contains("版本 V1.0"), "signature mark shows 社长杨鹏鹏 and 版本 V1.0")
+        check(sig.attributedTitle.string.contains("社长杨鹏鹏") && sig.attributedTitle.string.contains("版本 V1.1"), "signature mark shows 社长杨鹏鹏 and 版本 V1.1")
         let winH = c.editorWindow.contentView?.bounds.height ?? 0
         check(sig.frame.maxX <= (c.editorWindow.contentView?.bounds.width ?? 0) + 0.5 && sig.frame.minY > c.editorScroll.frame.maxY && sig.frame.maxY <= winH, "signature mark sits at bottom-right of the script editor area")
         let pop = c.makeProfilePopover()
@@ -1059,7 +1138,104 @@ enum SelfTest {
         let texts = subviews.compactMap { ($0 as? NSTextField)?.stringValue } + subviews.compactMap { ($0 as? NSButton)?.title }
         check(texts.contains(where: { $0.contains("码造社") }), "profile popover contains concise bio")
         check(texts.contains(where: { $0.contains("github.com/mazaoshe") }), "profile popover contains GitHub link")
-        check(texts.contains(where: { $0.contains("版本 V1.0") }), "profile popover shows version V1.0")
+        check(texts.contains(where: { $0.contains("版本 V1.1") }), "profile popover shows version V1.1")
+
+        c.setPlaying(false)
+        c.fontSlider.doubleValue = 48
+        c.fontSizeChanged(c.fontSlider)
+        func yNow() -> CGFloat { c.prompterScroll.contentView.bounds.minY }
+        let script = [String(repeating: "中文自动换行测试。", count: 30),
+                      String(repeating: "第二段内容。", count: 30),
+                      String(repeating: "第三段重录内容。", count: 40),
+                      String(repeating: "末段。", count: 40)].joined(separator: "\n \n")
+        c.editorTextView.string = script
+        c.renderPrompter(resetScroll: true)
+        let sections = c.sectionStarts()
+        check(sections.count == 4, "Chinese wrapped text uses blank-line sections")
+        let lead48 = c.readingLeadOffset()
+        check(lead48 > 80, "retake lead covers about two rendered lines at 48 pt (lead=\(Int(lead48)))")
+
+        // Third section, paused: start lands two lines below viewport top.
+        c.programmaticScroll(to: c.sectionY(sections[2]) + 80)
+        c.retakeSection()
+        let expected3 = max(0, c.sectionY(sections[2]) - c.readingLeadOffset())
+        check(abs(yNow() - expected3) < 1, "retake third section scrolls to its start minus lead")
+        check(abs((c.sectionY(sections[2]) - yNow()) - c.readingLeadOffset()) < 1, "third section start sits two lines below viewport top")
+        check(!c.isPlaying, "paused retake stays paused")
+        c.retakeSection()
+        check(abs(yNow() - expected3) < 1, "consecutive T presses stay on the same section")
+
+        // First section also gets the reading lead.
+        c.programmaticScroll(to: c.sectionY(sections[0]) + 40)
+        c.retakeSection()
+        check(abs((c.sectionY(sections[0]) - yNow()) - c.readingLeadOffset()) < 1, "first section start also sits two lines below viewport top")
+        check(!c.isPlaying, "first section retake stays paused")
+
+        // Lead scales with font size.
+        var leads: [CGFloat] = []
+        for size in [24.0, 80.0] {
+            c.fontSlider.doubleValue = size
+            c.fontSizeChanged(c.fontSlider)
+            c.renderPrompter(resetScroll: true)
+            let starts = c.sectionStarts()
+            let lead = c.readingLeadOffset()
+            leads.append(lead)
+            c.programmaticScroll(to: c.sectionY(starts[2]) + 60)
+            c.retakeSection()
+            check(abs((c.sectionY(starts[2]) - yNow()) - lead) < 1, "retake lead scales with \(Int(size)) pt font")
+        }
+        check(leads[0] < lead48 && lead48 < leads[1], "retake lead grows with font size (\(Int(leads[0])) < \(Int(lead48)) < \(Int(leads[1])))")
+
+        // Playing retake keeps playing and cancels any manual-scroll pause.
+        c.fontSlider.doubleValue = 48
+        c.fontSizeChanged(c.fontSlider)
+        c.renderPrompter(resetScroll: true)
+        let playingSections = c.sectionStarts()
+        c.programmaticScroll(to: c.sectionY(playingSections[2]) + 80)
+        c.setPlaying(true)
+        c.noteManualScroll()
+        c.retakeSection()
+        check(c.isPlaying && !c.isManualScrollSuspended, "playing retake keeps playing and clears manual scroll suspension")
+        check(abs((c.sectionY(playingSections[2]) - yNow()) - c.readingLeadOffset()) < 1, "playing retake lands with the same reading lead")
+        let afterRetakeY = yNow()
+        c.advance(dt: 1.0 / 60.0)
+        check(yNow() > afterRetakeY, "auto-scroll continues after playing retake")
+        c.setPlaying(false)
+
+        // One-line final section can reach the reading position from the bottom and via button/T.
+        c.editorTextView.string = String(repeating: "前段中文内容。", count: 60) + "\n\n短末段。"
+        c.renderPrompter(resetScroll: true)
+        let shortStarts = c.sectionStarts()
+        let lastY = c.sectionY(shortStarts.last!)
+        let finalLead = c.readingLeadOffset()
+        let expectedLast = max(0, lastY - finalLead)
+        check(c.maxScrollY() >= lastY, "single-line final section can reach reading edge")
+        c.programmaticScroll(to: c.maxScrollY())
+        c.editorWindow.contentView?.viewWithTag(105).map { ($0 as? NSButton)?.performClick(nil) }
+        check(abs(yNow() - expectedLast) < 1 && !c.isPlaying, "button at bottom selects short final section with lead and stays paused")
+        check(abs((lastY - yNow()) - finalLead) < 1, "single-line final section sits two lines below viewport top")
+        c.retakeSection()
+        check(abs(yNow() - expectedLast) < 1, "consecutive retake keeps single-line final section in place")
+
+        // Anchor boundary: just before final start (relative to reading line) selects preceding section.
+        c.programmaticScroll(to: max(0, lastY - finalLead - 2))
+        c.retakeSection()
+        let expectedFirst = max(0, c.sectionY(shortStarts[0]) - c.readingLeadOffset())
+        check(abs(yNow() - expectedFirst) < 1, "before section boundary selects preceding section")
+
+        // T at final section while playing keeps playback and uses lead.
+        c.programmaticScroll(to: lastY)
+        c.setPlaying(true)
+        let tEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: c.prompterWindow.windowNumber, context: nil, characters: "t", charactersIgnoringModifiers: "t", isARepeat: false, keyCode: 17)!
+        c.prompterTextView.keyDown(with: tEvent)
+        check(abs(yNow() - expectedLast) < 1 && c.isPlaying, "T at final boundary selects final section with lead and keeps playing")
+        c.setPlaying(false)
+
+        c.setPlaying(false)
+        c.editorTextView.string = " \n\n"
+        c.renderPrompter(resetScroll: true)
+        c.retakeSection()
+        check(c.sectionStarts().isEmpty && !c.isPlaying, "empty script retake is harmless")
 
         print(failures.isEmpty ? "SELFTEST PASS" : "SELFTEST FAIL: \(failures.count) check(s)")
         return failures.isEmpty
