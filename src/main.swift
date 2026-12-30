@@ -1111,7 +1111,7 @@ enum UpdateChecker {
 // MARK: - App controller
 
 final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSWindowDelegate {
-    static let displayVersion = "1.5.0"
+    static let displayVersion = "1.6.0"
     static let sampleScript = """
     欢迎使用本地提词器。
 
@@ -1120,7 +1120,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
     把这一段替换成你的口播稿，可以直接粘贴多行文字。
 
     开始：点击「开始 (Space)」按钮，或点一下提词窗后按空格。
-    暂停 / 继续：提词窗内按空格。
+    暂停 / 继续：提词窗内按空格；控制台焦点不在编辑区时按空格也可以。编辑区里按空格照常输入文字。
     手动滚动：在提词窗内用滚轮、触控板或方向键，自动滚动会暂时停下，松手后从当前位置继续。
     回到开头：按 R 或点击「回到顶部」。
     拖动窗口：按住提词窗内任意位置拖动；拖动边缘可调整大小。
@@ -1176,6 +1176,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
     var scriptDropdown: ScriptDropdownView?
     private(set) var isScriptDropdownOpen = false
     private var dropdownMouseMonitor: Any?
+    private var consoleSpaceMonitor: Any?
+    private var consoleBackgroundClickMonitor: Any?
     var renameOverlay: RenameOverlayView?
     var updateNoticeOverlay: UpdateNoticeOverlayView?
     private(set) var isCheckingForUpdates = false
@@ -1452,6 +1454,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        removeConsoleSpaceMonitor()
         saveSettings()
     }
 
@@ -1508,6 +1511,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         updateLibraryUI()
         updateFooterStatus()
         renderPrompter(resetScroll: true)
+        installConsoleSpaceMonitor()
     }
 
     private func makeScrollTextView(editable: Bool, prompter: Bool) -> (NSScrollView, NSTextView) {
@@ -1748,7 +1752,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         statusLabel.toolTip = "编辑内容自动保存到本机；字数不含空白字符，段数按空白行分隔"
         root.addSubview(statusLabel)
 
-        hintLabel = NSTextField(labelWithString: "Space 开始/暂停 · T 重录 · R 顶部 · 拖动提词窗可移动")
+        hintLabel = NSTextField(labelWithString: "Space 开始/暂停（编辑区除外） · T 重录 · R 顶部 · 拖动提词窗可移动")
         hintLabel.font = NSFont.systemFont(ofSize: 11)
         hintLabel.textColor = Palette.sub
         hintLabel.maximumNumberOfLines = 1
@@ -2652,6 +2656,89 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
 
     // MARK: Actions
 
+    // MARK: Console Space shortcut
+
+    /// Installs one local key monitor for the console window. Space toggles
+    /// playback unless text is being edited or a dropdown/overlay/popover is
+    /// active. Consuming the event here also prevents a focused button from
+    /// activating a second time.
+    func installConsoleSpaceMonitor() {
+        guard consoleSpaceMonitor == nil else { return }
+        consoleSpaceMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.handleConsoleSpaceEvent(event) ? nil : event
+        }
+        consoleBackgroundClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, event.window === self.editorWindow else { return event }
+            self.clearEditorFocusForBackgroundClick(event)
+            return event
+        }
+    }
+
+    func removeConsoleSpaceMonitor() {
+        if let monitor = consoleSpaceMonitor {
+            NSEvent.removeMonitor(monitor)
+            consoleSpaceMonitor = nil
+        }
+        if let monitor = consoleBackgroundClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            consoleBackgroundClickMonitor = nil
+        }
+    }
+
+    var isConsoleSpaceMonitorInstalled: Bool { consoleSpaceMonitor != nil && consoleBackgroundClickMonitor != nil }
+
+    /// Clicking blank console areas leaves text editing so Space can control
+    /// playback there. Clicks on the editor card, buttons, sliders, text fields
+    /// and overlays keep their normal focus behavior.
+    func clearEditorFocusForBackgroundClick(_ event: NSEvent) {
+        guard let window = editorWindow, let root = window.contentView,
+              let responder = window.firstResponder as? NSTextView, responder.isEditable else { return }
+        let point = root.convert(event.locationInWindow, from: nil)
+        if editorCard.frame.contains(point) { return }
+        guard let hit = root.hitTest(point) else { return }
+        var view: NSView? = hit
+        while let current = view {
+            if current is NSButton || current is NSSlider || current is NSTextView || current is NSScrollView { return }
+            if let field = current as? NSTextField, field.isEditable { return }
+            if current === editorCard || current === scriptDropdown
+                || current === renameOverlay || current === updateNoticeOverlay { return }
+            view = current.superview
+        }
+        window.makeFirstResponder(nil)
+    }
+
+    func hasActiveConsoleModalOrPopup() -> Bool {
+        isScriptDropdownOpen || renameOverlay != nil || updateNoticeOverlay != nil
+            || profilePopover?.isShown == true || editorWindow?.attachedSheet != nil
+            || NSApp.modalWindow != nil
+    }
+
+    func isEditingTextInConsole() -> Bool {
+        guard let window = editorWindow, let responder = window.firstResponder else { return false }
+        if let textView = responder as? NSTextView, textView.isEditable { return true }
+        if let textField = responder as? NSTextField, textField.isEditable { return true }
+        if let fieldEditor = window.fieldEditor(false, for: nil) as? NSTextView,
+           responder === fieldEditor, fieldEditor.isEditable { return true }
+        return false
+    }
+
+    /// Returns true when the event was consumed as the console play/pause
+    /// shortcut. Non-Space events, modified Space, other windows, text editing,
+    /// and modal/popup states pass through untouched.
+    @discardableResult
+    func handleConsoleSpaceEvent(_ event: NSEvent, in targetWindow: NSWindow? = nil) -> Bool {
+        guard event.type == .keyDown, event.keyCode == 49 else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .control])
+        guard mods.isEmpty else { return false }
+        guard let window = targetWindow ?? event.window, window === editorWindow else { return false }
+        guard !hasActiveConsoleModalOrPopup() else { return false }
+        guard !isEditingTextInConsole() else { return false }
+        if event.isARepeat { return true }
+        togglePlay()
+        return true
+    }
+
     @objc private func playButtonPressed(_ sender: Any?) {
         togglePlay()
         if isPlaying {
@@ -2844,6 +2931,101 @@ enum SelfTest {
         c.editorTextView.insertText(" ", replacementRange: NSRange(location: 1, length: 0))
         check(c.editorTextView.string == "A B" && !c.isPlaying, "normal space inserts in editor without toggling playback")
 
+        // 13b. Console Space shortcut: non-text focus toggles, editor and modals do not.
+        func consoleSpaceEvent(repeat isRepeat: Bool = false, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                             windowNumber: c.editorWindow.windowNumber, context: nil,
+                             characters: " ", charactersIgnoringModifiers: " ", isARepeat: isRepeat, keyCode: 49)!
+        }
+        check(c.isConsoleSpaceMonitorInstalled, "console installs a local key monitor for Space")
+        c.setPlaying(false)
+        check(c.editorWindow.makeFirstResponder(c.editorTextView), "editor can become console first responder")
+        check(!c.handleConsoleSpaceEvent(consoleSpaceEvent()), "Space event passes through while editor is focused")
+        check(!c.isPlaying, "Space with editor focus does not toggle playback")
+        let editorBefore = c.editorTextView.string
+        let insertSpot = (editorBefore as NSString).length
+        c.editorTextView.insertText(" ", replacementRange: NSRange(location: insertSpot, length: 0))
+        check(c.editorTextView.string == editorBefore + " " && !c.isPlaying,
+              "Space typed in editor inserts a space without toggling playback")
+
+        // Clicking a blank console area releases text focus so Space toggles playback there.
+        if let rootView = c.editorWindow.contentView {
+            func clickEvent(atRoot point: NSPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: .leftMouseDown, location: rootView.convert(point, to: nil),
+                                   modifierFlags: [], timestamp: 0, windowNumber: c.editorWindow.windowNumber,
+                                   context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+            }
+            check(c.editorWindow.makeFirstResponder(c.editorTextView), "editor focused before background click")
+            let insideCard = NSPoint(x: c.editorCard.frame.midX, y: c.editorCard.frame.midY)
+            c.clearEditorFocusForBackgroundClick(clickEvent(atRoot: insideCard))
+            check(c.editorWindow.firstResponder === c.editorTextView,
+                  "clicking inside the editor card keeps text focus")
+            c.clearEditorFocusForBackgroundClick(clickEvent(atRoot: NSPoint(x: 4, y: 4)))
+            check(!(c.editorWindow.firstResponder is NSTextView),
+                  "clicking a blank console area releases editor focus")
+            let consumedBlank = c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow)
+            check(consumedBlank && c.isPlaying,
+                  "Space after clicking a blank console area starts playback")
+            _ = c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow)
+            check(!c.isPlaying, "Space in blank console area pauses playback")
+        }
+
+        let focusButton = c.editorWindow.makeFirstResponder(c.playButton)
+        check(focusButton && c.editorWindow.firstResponder === c.playButton,
+              "play button can hold console keyboard focus")
+        let consumedStart = c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow)
+        check(consumedStart && c.isPlaying && c.playButton.title.contains("暂停"),
+              "Space on focused console button starts playback once and updates the button title")
+        let consumedStop = c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow)
+        check(consumedStop && !c.isPlaying && c.playButton.title.contains("开始"),
+              "second Space in console pauses playback instead of double-toggling")
+
+        // Shared playback state: a console start is visible to the prompter, and prompter Space pauses it.
+        _ = c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow)
+        check(c.isPlaying, "console Space starts shared playback")
+        c.prompterTextView.keyDown(with: spaceEvent())
+        check(!c.isPlaying && c.playButton.title.contains("开始"),
+              "prompter Space pauses playback started from the console and syncs the button")
+        c.prompterTextView.keyDown(with: spaceEvent())
+        check(c.isPlaying && c.playButton.title.contains("暂停"),
+              "prompter Space starts playback and syncs the console button")
+        _ = c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow)
+        check(!c.isPlaying && c.playButton.title.contains("开始"),
+              "console Space pauses playback started from the prompter")
+
+        // Key repeat is consumed but never toggles again.
+        check(c.handleConsoleSpaceEvent(consoleSpaceEvent(repeat: true), in: c.editorWindow) && !c.isPlaying,
+              "repeated Space key events are consumed without toggling playback")
+        // Modified Space and events from the prompter window are left alone.
+        check(!c.handleConsoleSpaceEvent(consoleSpaceEvent(modifiers: .command), in: c.editorWindow) && !c.isPlaying,
+              "Command-Space is not treated as the console play shortcut")
+        check(!c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.prompterWindow) && !c.isPlaying,
+              "console shortcut ignores events targeted at the prompter window")
+
+        // Dropdown open blocks the shortcut while it owns the keyboard.
+        c.openScriptDropdown()
+        check(c.editorWindow.makeFirstResponder(c.playButton) || c.isScriptDropdownOpen,
+              "dropdown opens for modal Space check")
+        check(!c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow) && !c.isPlaying,
+              "Space while script dropdown is open does not toggle playback")
+        c.closeScriptDropdown()
+
+        // Rename overlay blocks the shortcut.
+        _ = c.editorWindow.makeFirstResponder(c.playButton)
+        c.requestRenameCurrentScript()
+        check(!c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow) && !c.isPlaying,
+              "Space while rename overlay is open does not toggle playback")
+        c.dismissRenameModal()
+
+        // Update notice overlay blocks the shortcut.
+        _ = c.editorWindow.makeFirstResponder(c.playButton)
+        c.presentUpdateNotice(for: .upToDate(current: "1.6.0", latest: "1.6.0"))
+        check(!c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow) && !c.isPlaying,
+              "Space while update notice overlay is open does not toggle playback")
+        c.dismissUpdateNotice()
+        _ = c.editorWindow.makeFirstResponder(c.editorTextView)
+        c.setPlaying(false)
+
         // 14. Font size control updates prompter font
         c.fontSlider.doubleValue = 64
         c.fontSizeChanged(c.fontSlider)
@@ -2854,7 +3036,7 @@ enum SelfTest {
         c.editorWindow.contentView?.layoutSubtreeIfNeeded()
         c.editorWindow.contentView?.layout()
         let sig = c.signatureButton!
-        check(sig.attributedTitle.string.contains("社长杨鹏鹏") && sig.attributedTitle.string.contains("版本 1.5.0"), "signature mark shows 社长杨鹏鹏 and 版本 1.5.0")
+        check(sig.attributedTitle.string.contains("社长杨鹏鹏") && sig.attributedTitle.string.contains("版本 1.6.0"), "signature mark shows 社长杨鹏鹏 and 版本 1.6.0")
         let winH = c.editorWindow.contentView?.bounds.height ?? 0
         check(sig.frame.maxX <= (c.editorWindow.contentView?.bounds.width ?? 0) + 0.5 && sig.frame.minY > c.editorScroll.frame.maxY && sig.frame.maxY <= winH, "signature mark sits at bottom-right of the script editor area")
         let pop = c.makeProfilePopover()
@@ -2862,7 +3044,7 @@ enum SelfTest {
         let texts = subviews.compactMap { ($0 as? NSTextField)?.stringValue } + subviews.compactMap { ($0 as? NSButton)?.title }
         check(texts.contains(where: { $0.contains("码造社") }), "profile popover contains concise bio")
         check(texts.contains(where: { $0.contains("github.com/mazaoshe") }), "profile popover contains GitHub link")
-        check(texts.contains(where: { $0.contains("版本 1.5.0") }), "profile popover shows version 1.5.0")
+        check(texts.contains(where: { $0.contains("版本 1.6.0") }), "profile popover shows version 1.6.0")
 
         c.setPlaying(false)
         c.fontSlider.doubleValue = 48
@@ -3588,8 +3770,8 @@ enum SelfTest {
         ui.textDidChange(Notification(name: NSText.didChangeNotification, object: ui.editorTextView))
         check(ui.statusLabel.stringValue == "字数 3 · 段数 1",
               "footer ignores trailing blank lines after the last section")
-        check(ui.hintLabel.stringValue == "Space 开始/暂停 · T 重录 · R 顶部 · 拖动提词窗可移动",
-              "footer shows the concise shortcut hint")
+        check(ui.hintLabel.stringValue == "Space 开始/暂停（编辑区除外） · T 重录 · R 顶部 · 拖动提词窗可移动",
+              "footer shows the concise shortcut hint including the editor exception")
         uiRoot.layoutSubtreeIfNeeded()
         let hintBelowStatus = ui.hintLabel.frame.minY >= ui.statusLabel.frame.maxY
         let statusBelowActions = ui.statusLabel.frame.minY >= (uiRetake?.frame.maxY ?? 0)
@@ -3666,36 +3848,37 @@ enum SelfTest {
               "check update starts one asynchronous request, disables the menu item and does not block on a prompt")
         ui.checkForUpdates(nil)
         check(fetchCount == 1, "repeated clicks while a request is in flight do not start another request")
-        pendingCompletion?(.success(makeReleaseJSON(tag: "v1.6.0")))
+        pendingCompletion?(.success(makeReleaseJSON(tag: "v1.7.0", html: "https://github.com/mazaoshe/mac-teleprompter/releases/tag/v1.7.0")))
         guard let updateOverlay = ui.updateNoticeOverlay else { fatalError("update overlay missing") }
         check(!ui.isCheckingForUpdates && ui.checkUpdatesMenuItem?.isEnabled == true
               && ui.checkUpdatesMenuItem?.title == "检查更新…",
               "update response re-enables the menu item and clears the checking state")
-        check(ui.lastUpdateOutcome == .updateAvailable(current: "1.5.0", latest: "1.6.0",
-                                                       releaseURL: parsedRelease!.releaseURL)
-              && updateOverlay.titleLabel.stringValue == "发现新版本 1.6.0"
-              && updateOverlay.messageLabel.stringValue.contains("1.6.0")
+        let newerRelease = try? UpdateChecker.parseRelease(data: makeReleaseJSON(tag: "v1.7.0", html: "https://github.com/mazaoshe/mac-teleprompter/releases/tag/v1.7.0"))
+        check(ui.lastUpdateOutcome == .updateAvailable(current: "1.6.0", latest: "1.7.0",
+                                                       releaseURL: newerRelease!.releaseURL)
+              && updateOverlay.titleLabel.stringValue == "发现新版本 1.7.0"
+              && updateOverlay.messageLabel.stringValue.contains("1.7.0")
               && updateOverlay.primaryButton.title == "前往下载" && updateOverlay.secondaryButton?.title == "稍后",
               "available update shows latest version with Download and Later in the themed notice")
         check(ui.editorWindow.attachedSheet == nil && updateOverlay.superview === uiRoot,
               "update notice is an in-window themed overlay, not a system alert sheet")
         updateOverlay.primaryButton.performClick(nil)
-        check(openedURLs == [parsedRelease!.releaseURL] && ui.updateNoticeOverlay == nil,
+        check(openedURLs == [newerRelease!.releaseURL] && ui.updateNoticeOverlay == nil,
               "Download action opens the matching Release page and dismisses the notice")
 
-        ui.updateDataProvider = { _, completion in completion(.success(makeReleaseJSON(tag: "v1.6.0"))) }
+        ui.updateDataProvider = { _, completion in completion(.success(makeReleaseJSON(tag: "v1.7.0", html: "https://github.com/mazaoshe/mac-teleprompter/releases/tag/v1.7.0"))) }
         ui.checkForUpdates(nil)
         guard let laterOverlay = ui.updateNoticeOverlay else { fatalError("later update overlay missing") }
         laterOverlay.secondaryButton?.performClick(nil)
         check(openedURLs.count == 1 && ui.updateNoticeOverlay == nil,
               "Later dismisses the update notice without opening a browser")
 
-        ui.updateDataProvider = { _, completion in completion(.success(makeReleaseJSON(tag: "v1.5.0"))) }
+        ui.updateDataProvider = { _, completion in completion(.success(makeReleaseJSON(tag: "v1.6.0"))) }
         ui.checkForUpdates(nil)
         guard let currentOverlay = ui.updateNoticeOverlay else { fatalError("up-to-date overlay missing") }
-        check(ui.lastUpdateOutcome == .upToDate(current: "1.5.0", latest: "1.5.0")
+        check(ui.lastUpdateOutcome == .upToDate(current: "1.6.0", latest: "1.6.0")
               && currentOverlay.titleLabel.stringValue == "已是最新版本"
-              && currentOverlay.messageLabel.stringValue.contains("1.5.0")
+              && currentOverlay.messageLabel.stringValue.contains("1.6.0")
               && currentOverlay.primaryButton.title == "好" && currentOverlay.secondaryButton == nil,
               "up-to-date response shows a short latest-version notice with one acknowledgement")
         currentOverlay.primaryButton.performClick(nil)
