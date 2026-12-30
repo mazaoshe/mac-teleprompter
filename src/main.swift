@@ -354,6 +354,75 @@ final class CoralButton: NSButton {
     }
 }
 
+/// Layer-backed action button used inside NSPopover, where custom NSButton
+/// drawing can be bypassed by the popover's hosting view. Background color and
+/// attributed title are rendered by AppKit's normal button cell.
+final class PopoverActionButton: NSButton {
+    enum Style { case primary, secondary }
+    private let style: Style
+
+    init(title: String, style: Style, target: AnyObject?, action: Selector?) {
+        self.style = style
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        isBordered = false
+        bezelStyle = .regularSquare
+        setButtonType(.momentaryChange)
+        focusRingType = .none
+        wantsLayer = true
+        layer?.masksToBounds = true
+        applyAppearance(highlighted: false)
+        applyTitle()
+        setAccessibilityLabel(title)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func applyTitle() {
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        para.lineBreakMode = .byTruncatingTail
+        let color: NSColor = style == .primary ? .white : Palette.ink
+        let weight: NSFont.Weight = style == .primary ? .semibold : .medium
+        attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: weight),
+            .foregroundColor: color,
+            .paragraphStyle: para,
+        ])
+    }
+
+    private func applyAppearance(highlighted: Bool) {
+        switch style {
+        case .primary:
+            layer?.backgroundColor = (highlighted ? Palette.accentDark : Palette.accent).cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        case .secondary:
+            layer?.backgroundColor = (highlighted ? Palette.track : Palette.card).cgColor
+            layer?.borderWidth = 1
+            layer?.borderColor = Palette.line.cgColor
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.height / 2
+    }
+
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        applyAppearance(highlighted: flag)
+    }
+
+    func setTitleText(_ text: String) {
+        title = text
+        applyTitle()
+        setAccessibilityLabel(text)
+    }
+}
+
 // Fixed viewport guide at the same vertical position where T places the start
 // of a section. It is purely visual: hitTest returns nil so mouse/scroll events
 // reach the prompter surface underneath.
@@ -1111,7 +1180,7 @@ enum UpdateChecker {
 // MARK: - App controller
 
 final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, NSWindowDelegate {
-    static let displayVersion = "1.6.0"
+    static let displayVersion = "1.6.1"
     static let sampleScript = """
     欢迎使用本地提词器。
 
@@ -1172,6 +1241,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
     var readingLineButton: CoralButton!
     var signatureButton: NSButton!
     private var profilePopover: NSPopover?
+    var profileStatusLabel: NSTextField?
+    var profileCheckButton: PopoverActionButton?
+    var updateBannerButton: CoralButton!
+    private(set) var hasStartedAutomaticUpdateCheck = false
 
     var scriptDropdown: ScriptDropdownView?
     private(set) var isScriptDropdownOpen = false
@@ -1449,6 +1522,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         buildMenu()
         buildUI()
         showInitialWindows()
+        startAutomaticUpdateCheck()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -1759,6 +1833,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         hintLabel.lineBreakMode = .byTruncatingTail
         hintLabel.tag = 114
         root.addSubview(hintLabel)
+
+        updateBannerButton = CoralButton(title: "", style: .primary, target: self, action: #selector(updateBannerPressed(_:)))
+        updateBannerButton.tag = 121
+        updateBannerButton.toolTip = "发现新版本，点击查看并前往下载"
+        updateBannerButton.isHidden = true
+        root.addSubview(updateBannerButton)
     }
 
     private func makeSliderLabel(_ title: String) -> NSTextField {
@@ -1887,6 +1967,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         let leftW = max(0, signatureButton.frame.minX - 12 - leftX)
         statusLabel.frame = NSRect(x: leftX, y: footerY, width: leftW, height: 16)
         hintLabel.frame = NSRect(x: leftX, y: footerY + 18, width: leftW, height: 15)
+        updateBannerButton.frame = NSRect(x: w - pad - 186, y: 12, width: 186, height: 28)
     }
 
     private func showInitialWindows() {
@@ -2509,27 +2590,41 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
 
     // MARK: Manual update check
 
+    /// Runs once per app launch after the UI is up. The request itself is the
+    /// same asynchronous GitHub latest-release fetch as the manual command; a
+    /// failure or up-to-date result stays silent and never interrupts recording.
+    func startAutomaticUpdateCheck() {
+        guard !hasStartedAutomaticUpdateCheck else { return }
+        hasStartedAutomaticUpdateCheck = true
+        performUpdateCheck(isAutomatic: true)
+    }
+
     @objc func checkForUpdates(_ sender: Any?) {
+        performUpdateCheck(isAutomatic: false)
+    }
+
+    private func performUpdateCheck(isAutomatic: Bool) {
         guard !isCheckingForUpdates else { return }
-        closeScriptDropdown()
+        if !isAutomatic { closeScriptDropdown() }
         isCheckingForUpdates = true
         checkUpdatesMenuItem?.title = "正在检查更新…"
         checkUpdatesMenuItem?.isEnabled = false
+        updateProfileUpdateStatus()
         let endpoint = UpdateChecker.latestReleaseURL
         let fetch = updateDataProvider ?? { url, completion in
             UpdateChecker.fetchReleaseData(from: url, completion: completion)
         }
         let finish: (Result<Data, UpdateCheckError>) -> Void = { [weak self] result in
             if Thread.isMainThread {
-                self?.finishUpdateCheck(result)
+                self?.finishUpdateCheck(result, isAutomatic: isAutomatic)
             } else {
-                DispatchQueue.main.async { self?.finishUpdateCheck(result) }
+                DispatchQueue.main.async { self?.finishUpdateCheck(result, isAutomatic: isAutomatic) }
             }
         }
         fetch(endpoint, finish)
     }
 
-    private func finishUpdateCheck(_ result: Result<Data, UpdateCheckError>) {
+    private func finishUpdateCheck(_ result: Result<Data, UpdateCheckError>, isAutomatic: Bool) {
         isCheckingForUpdates = false
         checkUpdatesMenuItem?.title = "检查更新…"
         checkUpdatesMenuItem?.isEnabled = true
@@ -2547,6 +2642,49 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
             }
         }
         lastUpdateOutcome = outcome
+        updateProfileUpdateStatus()
+        if !isAutomatic {
+            presentUpdateNotice(for: outcome)
+        }
+    }
+
+    func profileUpdateStatusText() -> String {
+        if isCheckingForUpdates { return "正在检查更新…" }
+        guard let outcome = lastUpdateOutcome else { return "可手动检查新版本" }
+        switch outcome {
+        case .updateAvailable(_, let latest, _):
+            return "有新版本 v\(latest)"
+        case .upToDate:
+            return "已是最新版本"
+        case .failed:
+            return "检查失败，请稍后重试"
+        }
+    }
+
+    func updateProfileUpdateStatus() {
+        profileStatusLabel?.stringValue = profileUpdateStatusText()
+        profileCheckButton?.setTitleText(isCheckingForUpdates ? "检查中…" : "检查更新")
+        profileCheckButton?.isEnabled = !isCheckingForUpdates
+        updateUpdateBanner()
+    }
+
+    /// The console only shows a visible banner after a successful check that
+    /// found a newer version. Up-to-date, failed, and pending states hide it.
+    func updateUpdateBanner() {
+        guard updateBannerButton != nil else { return }
+        if case .updateAvailable(_, let latest, _)? = lastUpdateOutcome {
+            updateBannerButton.title = "发现新版本 v\(latest) · 查看"
+            updateBannerButton.isHidden = false
+            updateBannerButton.setAccessibilityLabel("发现新版本 v\(latest)，查看更新")
+        } else {
+            updateBannerButton.title = ""
+            updateBannerButton.isHidden = true
+        }
+    }
+
+    @objc private func updateBannerPressed(_ sender: Any?) {
+        guard let outcome = lastUpdateOutcome, case .updateAvailable = outcome else { return }
+        profilePopover?.performClose(nil)
         presentUpdateNotice(for: outcome)
     }
 
@@ -2602,6 +2740,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         if profilePopover == nil {
             profilePopover = makeProfilePopover()
         }
+        updateProfileUpdateStatus()
         guard let button = signatureButton else { return }
         profilePopover?.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
     }
@@ -2612,14 +2751,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         pop.animates = true
 
         let vc = NSViewController()
-        let v = LayoutView(frame: NSRect(x: 0, y: 0, width: 340, height: 176))
+        let v = LayoutView(frame: NSRect(x: 0, y: 0, width: 360, height: 218))
         vc.view = v
 
         let name = NSTextField(labelWithString: "社长杨鹏鹏")
         name.font = NSFont.systemFont(ofSize: 17, weight: .bold)
         name.textColor = Palette.ink
-        name.frame = NSRect(x: 20, y: 18, width: 300, height: 24)
+        name.frame = NSRect(x: 20, y: 18, width: 210, height: 24)
         v.addSubview(name)
+
+        let ver = NSTextField(labelWithString: "版本 \(AppController.displayVersion)")
+        ver.font = NSFont.systemFont(ofSize: 10)
+        ver.textColor = Palette.sub
+        ver.alignment = .right
+        ver.frame = NSRect(x: 236, y: 22, width: 104, height: 16)
+        v.addSubview(ver)
 
         let accent = NSView(frame: NSRect(x: 20, y: 46, width: 28, height: 3))
         accent.wantsLayer = true
@@ -2630,22 +2776,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSTextViewDelegate, 
         let bio = NSTextField(wrappingLabelWithString: "码造社社长，独立开发者，15 年全栈开发经验。\n专注 AI 工具、Obsidian 与个人知识管理，持续做产品、写代码、记录实践。")
         bio.font = NSFont.systemFont(ofSize: 12)
         bio.textColor = Palette.sub
-        bio.frame = NSRect(x: 20, y: 58, width: 300, height: 46)
+        bio.frame = NSRect(x: 20, y: 58, width: 320, height: 58)
         v.addSubview(bio)
 
-        let link = CoralButton(title: "GitHub · github.com/mazaoshe", style: .primary, target: self, action: #selector(openGitHub(_:)))
-        link.frame = NSRect(x: 20, y: 116, width: 214, height: 30)
+        let link = PopoverActionButton(title: "GitHub · github.com/mazaoshe", style: .primary,
+                                       target: self, action: #selector(openGitHub(_:)))
+        link.frame = NSRect(x: 20, y: 126, width: 320, height: 32)
         v.addSubview(link)
 
-        let ver = NSTextField(labelWithString: "提词器 · 版本 \(AppController.displayVersion)")
-        ver.font = NSFont.systemFont(ofSize: 10)
-        ver.textColor = Palette.sub
-        ver.alignment = .right
-        ver.frame = NSRect(x: 216, y: 124, width: 104, height: 16)
-        v.addSubview(ver)
+        let checkButton = PopoverActionButton(title: "检查更新", style: .secondary,
+                                              target: self, action: #selector(checkUpdatesFromProfile(_:)))
+        checkButton.frame = NSRect(x: 20, y: 168, width: 104, height: 30)
+        v.addSubview(checkButton)
+
+        let status = NSTextField(labelWithString: "")
+        status.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        status.textColor = Palette.sub
+        status.alignment = .left
+        status.maximumNumberOfLines = 1
+        status.lineBreakMode = .byTruncatingTail
+        status.frame = NSRect(x: 136, y: 175, width: 204, height: 16)
+        v.addSubview(status)
+
+        profileStatusLabel = status
+        profileCheckButton = checkButton
+        updateProfileUpdateStatus()
 
         pop.contentViewController = vc
         return pop
+    }
+
+    @objc private func checkUpdatesFromProfile(_ sender: Any?) {
+        profilePopover?.performClose(nil)
+        checkForUpdates(sender)
     }
 
     @objc private func openGitHub(_ sender: Any?) {
@@ -3019,7 +3182,7 @@ enum SelfTest {
 
         // Update notice overlay blocks the shortcut.
         _ = c.editorWindow.makeFirstResponder(c.playButton)
-        c.presentUpdateNotice(for: .upToDate(current: "1.6.0", latest: "1.6.0"))
+        c.presentUpdateNotice(for: .upToDate(current: "1.6.1", latest: "1.6.1"))
         check(!c.handleConsoleSpaceEvent(consoleSpaceEvent(), in: c.editorWindow) && !c.isPlaying,
               "Space while update notice overlay is open does not toggle playback")
         c.dismissUpdateNotice()
@@ -3036,7 +3199,7 @@ enum SelfTest {
         c.editorWindow.contentView?.layoutSubtreeIfNeeded()
         c.editorWindow.contentView?.layout()
         let sig = c.signatureButton!
-        check(sig.attributedTitle.string.contains("社长杨鹏鹏") && sig.attributedTitle.string.contains("版本 1.6.0"), "signature mark shows 社长杨鹏鹏 and 版本 1.6.0")
+        check(sig.attributedTitle.string.contains("社长杨鹏鹏") && sig.attributedTitle.string.contains("版本 1.6.1"), "signature mark shows 社长杨鹏鹏 and 版本 1.6.1")
         let winH = c.editorWindow.contentView?.bounds.height ?? 0
         check(sig.frame.maxX <= (c.editorWindow.contentView?.bounds.width ?? 0) + 0.5 && sig.frame.minY > c.editorScroll.frame.maxY && sig.frame.maxY <= winH, "signature mark sits at bottom-right of the script editor area")
         let pop = c.makeProfilePopover()
@@ -3044,7 +3207,30 @@ enum SelfTest {
         let texts = subviews.compactMap { ($0 as? NSTextField)?.stringValue } + subviews.compactMap { ($0 as? NSButton)?.title }
         check(texts.contains(where: { $0.contains("码造社") }), "profile popover contains concise bio")
         check(texts.contains(where: { $0.contains("github.com/mazaoshe") }), "profile popover contains GitHub link")
-        check(texts.contains(where: { $0.contains("版本 1.6.0") }), "profile popover shows version 1.6.0")
+        check(texts.contains(where: { $0.contains("版本 1.6.1") }), "profile popover shows version 1.6.1")
+        let profileButtons = subviews.compactMap { $0 as? PopoverActionButton }
+        let gitHubButton = profileButtons.first(where: { $0.title.contains("github.com/mazaoshe") })
+        let profileCheck = profileButtons.first(where: { $0.title == "检查更新" })
+        let profileBounds = pop.contentViewController?.view.bounds ?? .zero
+        check(profileButtons.count == 2 && gitHubButton != nil && profileCheck != nil,
+              "profile popover exposes visible GitHub and Check for Updates buttons")
+        if let gitHubButton, let profileCheck {
+            check(gitHubButton.frame.width > 100 && gitHubButton.frame.height >= 28
+                  && gitHubButton.frame.minX >= 0 && gitHubButton.frame.maxX <= profileBounds.maxX
+                  && gitHubButton.frame.maxY <= profileBounds.maxY
+                  && gitHubButton.attributedTitle.string.contains("github.com/mazaoshe")
+                  && gitHubButton.attributedTitle.attributes(at: 0, effectiveRange: nil)[.foregroundColor] as? NSColor == .white
+                  && gitHubButton.layer?.backgroundColor == Palette.accent.cgColor,
+                  "GitHub button in profile popover has visible accent background and white title")
+            check(profileCheck.frame.width >= 80 && profileCheck.frame.height >= 28
+                  && profileCheck.frame.maxX <= profileBounds.maxX && profileCheck.frame.maxY <= profileBounds.maxY
+                  && profileCheck.attributedTitle.string == "检查更新"
+                  && profileCheck.layer?.backgroundColor == Palette.card.cgColor,
+                  "Check for Updates button in profile popover is visible and labelled")
+        }
+        let profileTexts = (pop.contentViewController?.view.subviews ?? []).compactMap { ($0 as? NSTextField)?.stringValue }
+        check(profileTexts.contains(where: { $0.contains("检查") || $0.contains("更新") }),
+              "profile popover shows a short update status line")
 
         c.setPlaying(false)
         c.fontSlider.doubleValue = 48
@@ -3841,6 +4027,18 @@ enum SelfTest {
         }
         var openedURLs: [URL] = []
         ui.openURLAction = { openedURLs.append($0) }
+        let uiPopover = ui.makeProfilePopover()
+        let uiProfileButtons = (uiPopover.contentViewController?.view.subviews ?? []).compactMap { $0 as? PopoverActionButton }
+        let uiProfileCheck = uiProfileButtons.first(where: { $0.title == "检查更新" })
+        check(uiProfileCheck != nil && ui.profileCheckButton === uiProfileCheck,
+              "profile popover Check for Updates button is wired to the shared update flow")
+        check(ui.profileStatusLabel?.stringValue.contains("可手动检查") == true,
+              "profile popover starts with a concise manual-check status")
+        uiProfileCheck?.performClick(nil)
+        check(fetchCount == 1 && ui.isCheckingForUpdates
+              && ui.profileCheckButton?.title == "检查中…" && ui.profileCheckButton?.isEnabled == false
+              && ui.profileStatusLabel?.stringValue.contains("正在检查") == true,
+              "profile Check for Updates click uses the shared async check flow and shows checking state")
         ui.checkForUpdates(nil)
         check(fetchCount == 1 && requestedURL == UpdateChecker.latestReleaseURL
               && ui.isCheckingForUpdates && ui.checkUpdatesMenuItem?.isEnabled == false
@@ -3851,10 +4049,12 @@ enum SelfTest {
         pendingCompletion?(.success(makeReleaseJSON(tag: "v1.7.0", html: "https://github.com/mazaoshe/mac-teleprompter/releases/tag/v1.7.0")))
         guard let updateOverlay = ui.updateNoticeOverlay else { fatalError("update overlay missing") }
         check(!ui.isCheckingForUpdates && ui.checkUpdatesMenuItem?.isEnabled == true
-              && ui.checkUpdatesMenuItem?.title == "检查更新…",
-              "update response re-enables the menu item and clears the checking state")
+              && ui.checkUpdatesMenuItem?.title == "检查更新…"
+              && ui.profileCheckButton?.title == "检查更新" && ui.profileCheckButton?.isEnabled == true
+              && ui.profileStatusLabel?.stringValue == "有新版本 v1.7.0",
+              "update response re-enables the menu item, clears checking state and updates profile status")
         let newerRelease = try? UpdateChecker.parseRelease(data: makeReleaseJSON(tag: "v1.7.0", html: "https://github.com/mazaoshe/mac-teleprompter/releases/tag/v1.7.0"))
-        check(ui.lastUpdateOutcome == .updateAvailable(current: "1.6.0", latest: "1.7.0",
+        check(ui.lastUpdateOutcome == .updateAvailable(current: "1.6.1", latest: "1.7.0",
                                                        releaseURL: newerRelease!.releaseURL)
               && updateOverlay.titleLabel.stringValue == "发现新版本 1.7.0"
               && updateOverlay.messageLabel.stringValue.contains("1.7.0")
@@ -3873,12 +4073,12 @@ enum SelfTest {
         check(openedURLs.count == 1 && ui.updateNoticeOverlay == nil,
               "Later dismisses the update notice without opening a browser")
 
-        ui.updateDataProvider = { _, completion in completion(.success(makeReleaseJSON(tag: "v1.6.0"))) }
+        ui.updateDataProvider = { _, completion in completion(.success(makeReleaseJSON(tag: "v1.6.1"))) }
         ui.checkForUpdates(nil)
         guard let currentOverlay = ui.updateNoticeOverlay else { fatalError("up-to-date overlay missing") }
-        check(ui.lastUpdateOutcome == .upToDate(current: "1.6.0", latest: "1.6.0")
+        check(ui.lastUpdateOutcome == .upToDate(current: "1.6.1", latest: "1.6.1")
               && currentOverlay.titleLabel.stringValue == "已是最新版本"
-              && currentOverlay.messageLabel.stringValue.contains("1.6.0")
+              && currentOverlay.messageLabel.stringValue.contains("1.6.1")
               && currentOverlay.primaryButton.title == "好" && currentOverlay.secondaryButton == nil,
               "up-to-date response shows a short latest-version notice with one acknowledgement")
         currentOverlay.primaryButton.performClick(nil)
@@ -3905,6 +4105,75 @@ enum SelfTest {
               && ui.isCheckingForUpdates == false,
               "malformed update response produces a clear parse-error notice")
         ui.updateNoticeOverlay?.primaryButton.performClick(nil)
+
+        // Automatic startup check: one async request per launch, visible banner only for a newer release.
+        let autoNew = AppController(loadSettings: false)
+        autoNew.buildUI()
+        autoNew.layoutControls()
+        autoNew.editorWindow.contentView?.layoutSubtreeIfNeeded()
+        var autoFetches = 0
+        var autoPending: ((Result<Data, UpdateCheckError>) -> Void)?
+        autoNew.updateDataProvider = { _, completion in
+            autoFetches += 1
+            autoPending = completion
+        }
+        check(!autoNew.hasStartedAutomaticUpdateCheck && autoNew.updateBannerButton.isHidden,
+              "console starts with no visible update banner and no automatic check yet")
+        autoNew.startAutomaticUpdateCheck()
+        autoNew.startAutomaticUpdateCheck()
+        check(autoNew.hasStartedAutomaticUpdateCheck && autoFetches == 1 && autoNew.isCheckingForUpdates,
+              "startup automatic update check runs once per launch and awaits the async response")
+        check(autoNew.updateNoticeOverlay == nil && autoNew.updateBannerButton.isHidden,
+              "automatic check does not block the UI or show a banner before a result arrives")
+        autoPending?(.success(makeReleaseJSON(tag: "v1.7.0", html: "https://github.com/mazaoshe/mac-teleprompter/releases/tag/v1.7.0")))
+        let autoRootBounds = autoNew.editorWindow.contentView?.bounds ?? .zero
+        check(autoNew.updateNoticeOverlay == nil && !autoNew.isCheckingForUpdates,
+              "automatic newer-release result does not pop a blocking overlay")
+        check(!autoNew.updateBannerButton.isHidden
+              && autoNew.updateBannerButton.title == "发现新版本 v1.7.0 · 查看"
+              && autoNew.updateBannerButton.frame.width >= 150
+              && autoNew.updateBannerButton.frame.maxX <= autoRootBounds.maxX
+              && autoNew.updateBannerButton.frame.minY >= 0
+              && autoNew.profileUpdateStatusText() == "有新版本 v1.7.0",
+              "automatic newer-release result shows a clickable console banner and shared profile status")
+        var autoOpened: [URL] = []
+        autoNew.openURLAction = { autoOpened.append($0) }
+        autoNew.updateBannerButton.performClick(nil)
+        let autoExpectedURL = URL(string: "https://github.com/mazaoshe/mac-teleprompter/releases/tag/v1.7.0")!
+        check(autoNew.updateNoticeOverlay?.titleLabel.stringValue == "发现新版本 1.7.0"
+              && autoNew.updateNoticeOverlay?.primaryButton.title == "前往下载"
+              && autoNew.updateNoticeOverlay?.secondaryButton?.title == "稍后",
+              "clicking the update banner reuses the themed notice with Download and Later")
+        autoNew.updateNoticeOverlay?.primaryButton.performClick(nil)
+        check(autoOpened == [autoExpectedURL] && autoNew.updateNoticeOverlay == nil,
+              "Download from the banner notice opens the release page")
+        autoNew.updateDataProvider = { _, completion in completion(.success(makeReleaseJSON(tag: "v1.6.1"))) }
+        autoNew.checkForUpdates(nil)
+        check(autoNew.updateNoticeOverlay?.titleLabel.stringValue == "已是最新版本",
+              "manual check after an automatic result still uses the themed notice")
+        autoNew.updateNoticeOverlay?.primaryButton.performClick(nil)
+        check(autoNew.updateBannerButton.isHidden
+              && autoNew.lastUpdateOutcome == .upToDate(current: "1.6.1", latest: "1.6.1")
+              && autoNew.profileUpdateStatusText() == "已是最新版本",
+              "manual up-to-date result hides the shared banner and updates profile status")
+
+        let autoLatest = AppController(loadSettings: false)
+        autoLatest.buildUI()
+        autoLatest.updateDataProvider = { _, completion in completion(.success(makeReleaseJSON(tag: "v1.6.1"))) }
+        autoLatest.startAutomaticUpdateCheck()
+        check(autoLatest.updateBannerButton.isHidden && autoLatest.updateNoticeOverlay == nil
+              && !autoLatest.isCheckingForUpdates
+              && autoLatest.profileUpdateStatusText() == "已是最新版本",
+              "automatic check finding no newer version stays silent with no banner")
+
+        let autoFail = AppController(loadSettings: false)
+        autoFail.buildUI()
+        autoFail.updateDataProvider = { _, completion in completion(.failure(.network)) }
+        autoFail.startAutomaticUpdateCheck()
+        check(autoFail.updateBannerButton.isHidden && autoFail.updateNoticeOverlay == nil
+              && !autoFail.isCheckingForUpdates
+              && autoFail.profileUpdateStatusText() == "检查失败，请稍后重试",
+              "automatic check failure stays silent with no banner or error alert")
 
         print(failures.isEmpty ? "SELFTEST PASS" : "SELFTEST FAIL: \(failures.count) check(s)")
         return failures.isEmpty
